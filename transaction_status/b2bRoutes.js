@@ -83,6 +83,123 @@ router.post('/b2b-payment', async (req, res) => {
 });
 
 
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// Parses Daraja's pipe/ampersand-delimited AccountBalance string, e.g.
+// "Working Account|KES|700000.00|700000.00|0.00|0.00&Float Account|KES|0.00|0.00|0.00|0.00"
+// into an array of { account, currency, total, available, reserved, uncleared }.
+function parseAccountBalance(value) {
+  if (!value) return [];
+
+  return value.split('&').map((entry) => {
+    const [account, currency, total, available, reserved, uncleared] = entry.split('|');
+    return {
+      account,
+      currency,
+      total: parseFloat(total),
+      available: parseFloat(available),
+      reserved: parseFloat(reserved),
+      uncleared: parseFloat(uncleared),
+    };
+  });
+}
+
+// POST endpoint to query the M-Pesa Account Balance
+router.post('/account-balance', async (req, res) => {
+  const password = await getDarajaInitiatorPassword(2); // Swiftnet's own credentials (company_id=2)
+
+  if (!password) {
+    return res.status(404).json({ error: 'Initiator password not found for company_id' });
+  }
+
+  try {
+    const accessToken = await generateDarajaAccessToken();
+    const securityCredential = getSecurityCredential(password);
+
+    const payload = {
+      Initiator: "Swiftnet",
+      SecurityCredential: securityCredential,
+      CommandID: "AccountBalance",
+      PartyA: "4150219", // Your shortcode
+      IdentifierType: "4",
+      Remarks: "Account balance query",
+      QueueTimeOutURL: "https://swiftnetmain.twigasoft.xyz/b2b/balance-result",
+      ResultURL: "https://swiftnetmain.twigasoft.xyz/b2b/balance-result"
+    };
+
+    const response = await axios.post(
+      'https://api.safaricom.co.ke/mpesa/accountbalance/v1/query',
+      payload,
+      {
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json'
+        }
+      }
+    );
+
+    const { ConversationID } = response.data;
+
+    if (!ConversationID) {
+      return res.status(502).json({
+        status: 'error',
+        message: 'Daraja did not return a ConversationID to track this request',
+        data: response.data
+      });
+    }
+
+    console.log('Account balance request accepted by Daraja, polling for callback:', ConversationID);
+
+    // Daraja processes this asynchronously and posts the real answer to
+    // /b2b/balance-result later. Poll Redis (populated by that callback) for up
+    // to ~3 minutes, checking every 5 seconds, before giving up.
+    const redisKey = `balance_result:${ConversationID}`;
+    let result = null;
+
+    for (let attempt = 0; attempt < 36; attempt++) {
+      const cached = await redisClient.get(redisKey);
+      if (cached) {
+        result = JSON.parse(cached);
+        break;
+      }
+      if (attempt < 35) await sleep(5000);
+    }
+
+    if (!result) {
+      return res.status(504).json({
+        status: 'timeout',
+        message: 'Timed out waiting for the account balance callback from Daraja',
+        conversationId: ConversationID
+      });
+    }
+
+    if (String(result.ResultCode) !== '0') {
+      return res.status(502).json({
+        status: 'error',
+        message: result.ResultDesc || 'Account balance query failed',
+        data: result
+      });
+    }
+
+    const resultParameters = result.ResultParameters?.ResultParameter || [];
+    const accountBalanceParam = resultParameters.find((p) => p.Key === 'AccountBalance');
+
+    res.status(200).json({
+      status: 'success',
+      conversationId: ConversationID,
+      completedAt: resultParameters.find((p) => p.Key === 'BOCompletedTime')?.Value || null,
+      balances: parseAccountBalance(accountBalanceParam?.Value)
+    });
+
+  } catch (error) {
+    console.error('Account Balance Error:', error.response?.data || error.message);
+    await logTransactionError('account_balance', error.response?.data || error.message);
+    res.status(500).json({ status: 'error', message: 'Account balance request failed', error: error.response?.data || error.message });
+  }
+});
+
 // Store Callback from Daraja
 // Safaricom IPs to allow
 const allowedIps = [
@@ -147,6 +264,45 @@ router.post('/b2b-result', async (req, res) => {
     res.status(200).json({ message: 'B2B result accepted' });
   } catch (err) {
     console.error('Error queuing B2B result:', err);
+    res.status(500).json({ message: 'Internal server error' });
+  }
+});
+
+// Callback for AccountBalance queries. Unlike /b2b-result (a generic queue
+// consumed later by a worker), this is keyed by ConversationID in Redis so
+// the specific /account-balance request that's still polling can find its
+// own answer even if several balance checks are in flight at once.
+router.post('/balance-result', async (req, res) => {
+  console.log('Start Processing Account Balance result callback');
+
+  const rawIp =
+    req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.ip;
+  const clientIp = normalizeIp(rawIp);
+
+  if (!allowedIps.includes(clientIp)) {
+    console.warn(`Rejected Account Balance callback from disallowed IP: ${clientIp}`);
+    return res.status(403).json({ message: 'Forbidden: IP not allowed' });
+  }
+
+  try {
+    const result = req.body.Result;
+    if (!result || !result.ConversationID) {
+      return res.status(400).json({ message: 'Invalid payload' });
+    }
+
+    console.log('✅ Valid Account Balance callback received:', JSON.stringify(req.body, null, 2));
+
+    // 10 minute TTL - comfortably longer than the ~3 minute poll window on
+    // the request side, in case Daraja is slow to call back.
+    await redisClient.set(
+      `balance_result:${result.ConversationID}`,
+      JSON.stringify(result),
+      { EX: 600 }
+    );
+
+    res.status(200).json({ message: 'Account balance result accepted' });
+  } catch (err) {
+    console.error('Error storing Account Balance result:', err);
     res.status(500).json({ message: 'Internal server error' });
   }
 });
