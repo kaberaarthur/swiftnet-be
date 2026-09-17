@@ -2,8 +2,10 @@ const express = require('express');
 const router = express.Router();
 const axios = require('axios');
 const moment = require('moment');
+const fs = require('fs');
 const db = require('../dbPromise');
 const redisClient = require("../services/redis");
+const { verifyToken } = require('../systemFunctions');
 
 const { logBasicAmount } = require('./b2bHelperRoutes'); // Import the helper function
 
@@ -325,6 +327,33 @@ router.get('/last-working-balance', async (req, res) => {
     res.status(200).json({ balance });
   } catch (error) {
     console.error('Error fetching last working account balance:', error);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+// GET endpoint for the "check-bal" page - reads the JSON history written by the
+// balance-monitor.py cron job (every 5 minutes, pruned to the last 24 hours).
+// Superadmin-only: this is Swiftnet's own platform-wide M-Pesa balance, not
+// scoped to any one company.
+const BALANCE_HISTORY_FILE = '/root/py-cron/swiftnet-python-cron/balance_history.json';
+
+router.get('/balance-history', verifyToken, async (req, res) => {
+  if (req.userType !== 'superadmin') {
+    return res.status(403).json({ error: 'You are not authorized to make this request' });
+  }
+
+  try {
+    if (!fs.existsSync(BALANCE_HISTORY_FILE)) {
+      return res.status(200).json([]);
+    }
+
+    const raw = fs.readFileSync(BALANCE_HISTORY_FILE, 'utf8');
+    const history = JSON.parse(raw);
+
+    // Newest first for display
+    res.status(200).json(Array.isArray(history) ? [...history].reverse() : []);
+  } catch (error) {
+    console.error('Error reading balance history:', error);
     res.status(500).json({ error: 'Internal server error' });
   }
 });
