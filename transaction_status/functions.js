@@ -152,9 +152,7 @@ async function sendSmsViaAfricastalking({ message, phone, companyId }) {
     if (rows.length > 0) {
         console.log(rows[0].africas_talking_sender_id);
     } else {
-        return res.status(403).json({ 
-            message: "We don't know who you represent" 
-        });
+        throw new Error(`Company ${companyId} not found for SMS`);
     }
 
     const company = rows[0];

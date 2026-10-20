@@ -4,6 +4,8 @@ const axios = require('axios');
 const db = require('../dbPromise');
 const fs = require('fs');
 const { verifyToken } = require('../systemFunctions');
+const { sendSmsViaAfricastalking } = require('../transaction_status/functions');
+const { getPlanCycleDays, priceForPeriod, computeNewEndDate, buildRenewalSms } = require('../services/renewal');
 
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -77,7 +79,8 @@ const checkForPPPOEPayment = async (
 
 // POST endpoint: payment-request-pro
 router.post('/pppoe-payment-request-pro', async (req, res) => {
-    const { client_id } = req.body;
+    // period: 'month' | 'week' | 'day' (optional, defaults to the plan's own cycle), count: number of periods
+    const { client_id, period, count } = req.body;
     console.log("Started Processing Payment: ", client_id);
 
     try {
@@ -105,7 +108,14 @@ router.post('/pppoe-payment-request-pro', async (req, res) => {
             // Destructure the necessary fields from the plan query results
             const { plan_validity, plan_name, router_id } = planResults[0];
 
-            let amount = Number(client.plan_fee) + Number(client.installation_fee);
+            const renewal = priceForPeriod({
+                planFee: client.plan_fee,
+                cycleDays: getPlanCycleDays(planResults[0]),
+                period,
+                count
+            });
+
+            let amount = renewal.amount + Number(client.installation_fee || 0);
 
             // Query the payhero_settings table
             const [payheroResults] = await db.query(
@@ -182,22 +192,9 @@ router.post('/pppoe-payment-request-pro', async (req, res) => {
                                 // User found, Calculate the new expiry date base on whether the plan has already expired or not.
 
                                 const startDate = new Date(); // Current timestamp
-                                const daysToAdd = 30; // Number of days to add
-                                const current_endDate = client.end_date ? new Date(client.end_date) : null; 
-                                // Check if the current_endDate is in the past
-
-                                if (current_endDate && current_endDate < startDate) {
-                                    // If the current_endDate is past, add 30 days to startDate
-                                    endDate = new Date(startDate.getTime() + daysToAdd * 24 * 60 * 60 * 1000);
-                                    console.log("Renewing after expiry: ", endDate);
-                                } else if (current_endDate) {
-                                    // If the current_endDate is not past, add 30 days to current_endDate
-                                    endDate = new Date(current_endDate.getTime() + daysToAdd * 24 * 60 * 60 * 1000);
-                                    console.log("Renewing before expiry: ", endDate);
-                                } else {
-                                    endDate = new Date(startDate.getTime() + daysToAdd * 24 * 60 * 60 * 1000);
-                                    console.log("New Client: ", endDate);
-                                }
+                                // Extends from the current end date, or from now if already expired
+                                endDate = computeNewEndDate(client.end_date, renewal.totalDays).toDate();
+                                console.log(`Renewing for ${renewal.count} ${renewal.period}(s): `, endDate);
 
                                 const installation_fee = 0;
 
@@ -224,6 +221,22 @@ router.post('/pppoe-payment-request-pro', async (req, res) => {
                                     );
 
                                     console.log(`Updated record with ID: ${clientId}`);
+
+                                    // A failed SMS must not block the renewal
+                                    try {
+                                        await sendSmsViaAfricastalking({
+                                            message: buildRenewalSms({
+                                                amountPaid: renewal.amount,
+                                                planName: plan_name,
+                                                breakdown: renewal.breakdown,
+                                                newEndDate: endDate
+                                            }),
+                                            phone: client.phone_number,
+                                            companyId: client.company_id
+                                        });
+                                    } catch (smsError) {
+                                        console.error('Renewal SMS failed, continuing:', smsError.message);
+                                    }
 
                                     // Return success response with new end date
                                     return res.status(200).json({

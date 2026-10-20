@@ -16,6 +16,13 @@ const {
   checkCompanyPaymentDetails,
   forwardPayments
 } = require('./functions');
+const {
+  getPlanCycleDays,
+  computeExtension,
+  computeNewEndDate,
+  describeBreakdown,
+  buildRenewalSms
+} = require('../services/renewal');
 
 
 // GET /credential/:id — Example endpoint
@@ -163,6 +170,12 @@ router.post('/', async (req, res) => {
     // Add a way to confirm or reject the transaction - Why are we doing this check, I don't get it.
     // 1. Wait for transaction from callback
     const payment = await waitForPaymentReceipt(transaction_code);
+
+    if (!payment) {
+        console.log('❌ No payment found after waiting.');
+        return res.status(403).json({ success: false, message: 'We could not trace your payment' });
+    };
+
     const paymentDate = moment(payment.timestamp);
     const oneWeekAgo = moment().subtract(7, 'days');
 
@@ -174,117 +187,119 @@ router.post('/', async (req, res) => {
         });
     }
 
-    if (!payment) {
-        console.log('❌ No payment found after waiting.');
-        return res.status(403).json({ success: false, message: 'We could not trace your payment' });
-    };
-
-    // 2. Confirm if Amount equals or doubles the required transaction fee
+    // 2. Work out how many months, weeks and days the amount covers
     const amountPaid = parseFloat(payment.Amount);
     const planFee = parseFloat(user.plan_fee);
-    const dailyRate = planFee / 30;
 
-    console.log(`💰 Amount Paid: ${amountPaid}, Plan Fee: ${planFee}, Daily Rate: ${dailyRate}`);
+    const [planRows] = await db.execute(
+        'SELECT plan_name, plan_validity FROM pppoe_plans WHERE id = ?',
+        [Number(user.plan_id)]
+    );
+    const plan = planRows[0] || { plan_name: user.plan_name };
+    const cycleDays = getPlanCycleDays(plan);
+    const extension = computeExtension({ planFee, cycleDays, amountPaid });
 
-    if (amountPaid >= planFee) {
-        const baseMonths = 1; // Always start with 1 full month
-        const remaining = amountPaid - planFee;
+    console.log(`💰 Amount Paid: ${amountPaid}, Plan Fee: ${planFee}, Rates:`, extension.rates);
 
-        // Calculate extra days
-        const extraDays = Math.floor(remaining / dailyRate);
+    if (extension.totalDays === 0) {
+        return res.status(400).json({
+            success: false,
+            message: `❌ Payment is less than the minimum renewal amount of Kes ${extension.minimumAmount}. Kindly contact customer support for advice.`
+        });
+    }
 
-        console.log(`✅ Payment covers 1 full month + ${extraDays} extra day(s)`);
+    console.log(`✅ Payment covers ${describeBreakdown(extension.breakdown)} (${extension.totalDays} days), Kes ${extension.leftover} not used`);
 
-        // Time setup
-        const nowNairobi = moment.tz("Africa/Nairobi");
-        const clientEndDateNairobi = moment.tz(user.end_date, "Africa/Nairobi");
-        const baseDate = clientEndDateNairobi.isBefore(nowNairobi) ? nowNairobi : clientEndDateNairobi;
+    const newEndDate = computeNewEndDate(user.end_date, extension.totalDays);
+    const formattedNewEndDate = newEndDate.format("YYYY-MM-DD HH:mm:ss");
 
-        // Add time
-        const newEndDate = baseDate.clone().add(baseMonths, "months").add(extraDays, "days");
-        const formattedNewEndDate = newEndDate.format("YYYY-MM-DD HH:mm:ss");
+    // Update client subscription
+    const client_id = user.id;
 
-        // console.log(`⏳ New subscription end date: ${formattedNewEndDate}`);
+    await db.execute(
+        'UPDATE pppoe_clients SET installation_fee = 0, end_date = ? WHERE id = ?',
+        [formattedNewEndDate, client_id]
+    );
+    console.log(`✅ Updated pppoe_clients table for client_id: ${client_id}`);
 
-        // Update client subscription
-        const client_id = user.id;
+    // Update payment record
+    await db.execute(
+        'UPDATE pppoe_payments SET company_id = ?, customer_id = ?, router_id = ?, usedStatus = ?, plan_id = ? WHERE id = ?',
+        [user.company_id, client_id, user.router_id, "used", user.plan_id, payment.id]
+    );
+    console.log(`✅ Updated pppoe_payments table for payment ID: ${payment.id}`);
 
-        await db.execute(
-            'UPDATE pppoe_clients SET installation_fee = 0, end_date = ? WHERE id = ?',
-            [formattedNewEndDate, client_id]
-        );
-        console.log(`✅ Updated pppoe_clients table for client_id: ${client_id}`);
+    // Send SMS to the customer - a failed SMS must not block the renewal
+    try {
+        const smsResponse = await sendSmsViaAfricastalking({
+            message: buildRenewalSms({
+                amountPaid,
+                planName: user.plan_name,
+                breakdown: extension.breakdown,
+                newEndDate
+            }),
+            phone: user.phone_number,
+            companyId: user.company_id
+        });
+        console.log("Response from Africas Talking: ", smsResponse);
+    } catch (smsError) {
+        console.error("Renewal SMS failed, continuing:", smsError.message);
+    }
 
-        // Update payment record
-        await db.execute(
-            'UPDATE pppoe_payments SET company_id = ?, customer_id = ?, router_id = ?, usedStatus = ?, plan_id = ? WHERE id = ?',
-            [user.company_id, client_id, user.router_id, "used", user.plan_id, payment.id]
-        );
-        console.log(`✅ Updated pppoe_payments table for payment ID: ${payment.id}`);
+    console.log("Now enabling client on mikrotik.")
 
-        console.log("Now enabling client on mikrotik.")
+    // Enable Client on Mikrotik Here
 
-        // Enable Client on Mikrotik Here
+    try {
+        // Transfer Funds to Recipient Company Here
+        console.log("Forwarding payment to Recipient Company if required...");
 
-        try {
-            // Transfer Funds to Recipient Company Here
-            console.log("Forwarding payment to Recipient Company if required...");
+        const currentCompanyId = user.company_id;
 
-            currentCompanyId = user.company_id;
+        const companyDetailsResult = await checkCompanyPaymentDetails(currentCompanyId);
 
-            const companyDetailsResult = await checkCompanyPaymentDetails(currentCompanyId);
+        // Here, only pppoe payments are being forwarded
+        if (companyDetailsResult.success) {
+          const { paybill_no, account_no } = companyDetailsResult.data;
+          console.log("Forwarding payment to company:", paybill_no, account_no, amountPaid);
+          forwardPayments(paybill_no, account_no, amountPaid)
+        }
+        /* */
 
-            // Here, only pppoe payments are being forwarded
-            if (companyDetailsResult.success) {
-              const { paybill_no, account_no } = companyDetailsResult.data;
-              console.log("Forwarding payment to company:", paybill_no, account_no, amountPaid);
-              forwardPayments(paybill_no, account_no, amountPaid)
-            }
-            /* */
+        const enableClientResponse = await fetch("http://localhost:3001/api/enable-client", {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+                "Authorization": `Bearer ${req.headers.authorization}` // Assuming auth token is needed
+            },
+            body: JSON.stringify({ client_id: client_id })
+        });
 
-            const enableClientResponse = await fetch("http://localhost:3001/api/enable-client", {
-                method: "POST",
-                headers: {
-                    "Content-Type": "application/json",
-                    "Authorization": `Bearer ${req.headers.authorization}` // Assuming auth token is needed
-                },
-                body: JSON.stringify({ client_id: client_id })
-            });
-        
-            const enableClientData = await enableClientResponse.json();
-        
-            if (!enableClientResponse.ok) {
-                console.error("Failed to enable client:", enableClientData);
-                return res.status(enableClientResponse.status).json({
-                    message: "Client updated, but enabling client failed.",
-                    error: enableClientData
-                });
-            }
-        
-            console.log("Client Update Successful:", enableClientData);
+        const enableClientData = await enableClientResponse.json();
 
-            // Send SMS to the customer
-            const smsResponse = await sendSmsViaAfricastalking({
-                message: `Hello, your Fibre Internet subscription has been extended, it will now expire on ${formattedNewEndDate}.`,
-                phone: user.phone_number,
-                companyId: user.company_id
-            });
-
-            console.log("Response from Africas Talking: ", smsResponse);
-
-        } catch (error) {
-            console.error("Error enabling client:", error);
-            return res.status(500).json({
-                message: "Client updated, but an error occurred while enabling client on Mikrotik.",
-                error: error.message
+        if (!enableClientResponse.ok) {
+            console.error("Failed to enable client:", enableClientData);
+            return res.status(enableClientResponse.status).json({
+                message: "Client updated, but enabling client failed.",
+                error: enableClientData
             });
         }
 
-    } else {
-        // console.log('❌ Payment is less than the required plan fee.');
-        return res.status(400).json({
-            success: false,
-            message: '❌ Payment is less than the required plan fee. Kindly contact customer support for advice.'
+        console.log("Client Update Successful:", enableClientData);
+
+        return res.status(200).json({
+            success: true,
+            message: `Your subscription has been extended by ${describeBreakdown(extension.breakdown)}.`,
+            new_end_date: formattedNewEndDate,
+            days_added: extension.totalDays,
+            breakdown: extension.breakdown
+        });
+
+    } catch (error) {
+        console.error("Error enabling client:", error);
+        return res.status(500).json({
+            message: "Client updated, but an error occurred while enabling client on Mikrotik.",
+            error: error.message
         });
     }
 

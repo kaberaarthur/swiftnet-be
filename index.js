@@ -109,6 +109,9 @@ const companyPlansRoutes = require("./company_plans/allRoutes.js");
 // Hotspot Management (sites + payments)
 const hotspotManagementRoutes = require("./hotspot_management/allRoutes.js");
 
+// PPPoE speed upgrade migration (per router)
+const planMigrationRoutes = require("./plan_migration/allRoutes.js");
+
 
 const app = express();
 const port = 8000;
@@ -207,6 +210,9 @@ app.use('/company-plans', companyPlansRoutes);
 
 // Hotspot Management (sites + payments)
 app.use(hotspotManagementRoutes);
+
+// PPPoE speed upgrade migration (per router)
+app.use("/plan-migration", planMigrationRoutes);
 
 // Home route
 app.get('/', (req, res) => {
