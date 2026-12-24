@@ -4,8 +4,59 @@ const jwt = require('jsonwebtoken');
 const db = require('./dbPromise');
 const axios = require("axios");
 const { verifyToken } = require('./systemFunctions');
+const redisClient = require('./services/redis');
+const crypto = require('crypto');
 
 const router = express.Router();
+
+// ---------------------------------------------------------------------------
+// Password security helpers
+// ---------------------------------------------------------------------------
+
+// Forgot-password codes live in Redis (not the users table) so they expire
+// on their own and can only be guessed a few times.
+const OTP_TTL_SECONDS = 5 * 60;
+const OTP_MAX_ATTEMPTS = 5;
+const otpKey = (phone) => `password_reset_otp:${String(phone).trim()}`;
+
+function clientIp(req) {
+    return (req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.ip || '').replace('::ffff:', '');
+}
+
+// Write a password event to local_logs. `actor` is the user who did it (null
+// for the forgot-password flow, where the account owner is the actor).
+// A logging failure must never block the password change itself.
+async function logPasswordEvent(req, { actorId, targetId, description }) {
+    try {
+        const [rows] = await db.execute(
+            'SELECT id, name, user_type, company_id, company_username FROM users WHERE id = ?',
+            [actorId || targetId]
+        );
+        const actor = rows[0] || {};
+        await db.execute(
+            `INSERT INTO local_logs
+             (user_type, ip_address, description, company_id, company_username, user_id, name, router_id)
+             VALUES (?, ?, ?, ?, ?, ?, ?, NULL)`,
+            [
+                actor.user_type || null,
+                clientIp(req),
+                description,
+                actor.company_id || null,
+                actor.company_username || null,
+                actor.id || null,
+                actor.name || null,
+            ]
+        );
+    } catch (err) {
+        console.error('Failed to write password log:', err.message);
+    }
+}
+
+async function describeUser(userId) {
+    const [rows] = await db.execute('SELECT id, name, email, user_type FROM users WHERE id = ?', [userId]);
+    const u = rows[0];
+    return u ? `${u.name} (${u.email}, ${u.user_type}, ID ${u.id})` : `user ID ${userId}`;
+}
 
 // Route to verify token and check expiration
 router.get('/verify-token', (req, res) => {
@@ -528,7 +579,7 @@ router.post('/users/:id/reset-password', verifyToken, async (req, res) => {
 
     try {
         const [userResult] = await db.execute(
-            'SELECT company_id FROM users WHERE id = ? AND deleted_at IS NULL',
+            'SELECT company_id, user_type FROM users WHERE id = ? AND deleted_at IS NULL',
             [userId]
         );
 
@@ -540,8 +591,23 @@ router.post('/users/:id/reset-password', verifyToken, async (req, res) => {
             return res.status(403).json({ message: 'User does not belong to your company' });
         }
 
+        // Only a superadmin may reset a superadmin's password.
+        if (userResult[0].user_type === 'superadmin' && req.userType !== 'superadmin') {
+            return res.status(403).json({ message: "Only a superadmin can reset a superadmin's password" });
+        }
+
         const hashedPassword = await bcrypt.hash(newPassword, 8);
-        await db.execute('UPDATE users SET password = ? WHERE id = ?', [hashedPassword, userId]);
+        // Bumping token_version logs the user out of every existing session.
+        await db.execute(
+            'UPDATE users SET password = ?, token_version = COALESCE(token_version, 0) + 1 WHERE id = ?',
+            [hashedPassword, userId]
+        );
+
+        const [actorRows] = await db.execute('SELECT name FROM users WHERE id = ?', [req.userId]);
+        await logPasswordEvent(req, {
+            actorId: req.userId,
+            description: `${actorRows[0]?.name || `User ID ${req.userId}`} (${req.userType}) reset the password for ${await describeUser(userId)}`,
+        });
 
         res.json({ message: 'Password reset successfully' });
     } catch (err) {
@@ -557,35 +623,43 @@ const SENDER_ID = "SwiftKenya";
 
 // POST endpoint for sending OTP
 router.post("/send-otp", async (req, res) => {
-    const { phoneNumber } = req.body;
+    const phoneNumber = String(req.body?.phoneNumber || '').trim();
 
     if (!phoneNumber) {
         return res.status(400).json({ success: false, message: "Phone number is required" });
     }
 
     try {
-        // Query the database and store result in a const
-        const [rows] = await db.query("SELECT id FROM users WHERE phone = ?", [phoneNumber]);
+        const [rows] = await db.query(
+            "SELECT id FROM users WHERE phone = ? AND deleted_at IS NULL",
+            [phoneNumber]
+        );
 
         if (rows.length === 0) {
             return res.status(404).json({ success: false, message: "This phone number is not registered" });
         }
 
-        // If user exists, proceed to send OTP
-        sendOtp(phoneNumber, res);
+        // A reset must target exactly one account.
+        if (rows.length > 1) {
+            return res.status(409).json({ success: false, message: "Several accounts use this phone number. Please contact support to reset your password." });
+        }
+
+        await sendOtp(phoneNumber, rows[0].id, res);
     } catch (error) {
         console.error("Database error:", error);
         return res.status(500).json({ success: false, message: "Database query error" });
     }
 });
 
-// Function to send OTP via Africa's Talking API and update the database
-const sendOtp = async (phoneNumber, res) => {
-    const otp = Math.floor(100000 + Math.random() * 900000); // Generate 6-digit OTP
-    const message = `Your OTP is: ${otp}`;
+// Send a forgot-password code by SMS. The code is kept in Redis for
+// OTP_TTL_SECONDS and is NEVER returned in the response - only the phone's
+// owner can see it.
+const sendOtp = async (phoneNumber, userId, res) => {
+    const otp = String(crypto.randomInt(100000, 1000000)); // 6-digit code
+    const message = `Your OTP is: ${otp}. It expires in 5 minutes.`;
 
     try {
-        const response = await axios.post(
+        await axios.post(
             AFRICASTALKING_API_URL,
             {
                 username: AFRICASTALKING_USERNAME,
@@ -602,15 +676,15 @@ const sendOtp = async (phoneNumber, res) => {
             }
         );
 
-        // Update OTP in the database after successful sending
-        await db.query("UPDATE users SET otp = ? WHERE phone = ?", [otp, phoneNumber]);
+        await redisClient.set(
+            otpKey(phoneNumber),
+            JSON.stringify({ userId, otp, attempts: 0 }),
+            { EX: OTP_TTL_SECONDS }
+        );
+        // Clear any old never-expiring code left in the users table.
+        await db.query("UPDATE users SET otp = NULL WHERE id = ?", [userId]);
 
-        res.json({
-            success: true,
-            message: "OTP sent successfully",
-            otp, // Send OTP back (for testing, remove in production)
-            response: response.data,
-        });
+        res.json({ success: true, message: "OTP sent successfully" });
     } catch (error) {
         console.error("Error sending OTP:", error.response?.data || error.message);
         res.status(500).json({
@@ -622,31 +696,52 @@ const sendOtp = async (phoneNumber, res) => {
 
 // POST endpoint for resetting password
 router.post("/reset-password", async (req, res) => {
-    const { phoneNumber, otp, password } = req.body;
+    const phoneNumber = String(req.body?.phoneNumber || '').trim();
+    const otp = String(req.body?.otp || '').trim();
+    const { password } = req.body || {};
 
     if (!phoneNumber || !otp || !password) {
         return res.status(400).json({ success: false, message: "Phone number, OTP, and password are required" });
     }
 
-    try {
-        // Check if user exists and OTP matches
-        const [rows] = await db.query("SELECT id, otp FROM users WHERE phone = ?", [phoneNumber]);
+    if (String(password).length < 8) {
+        return res.status(400).json({ success: false, message: "New password must be at least 8 characters long" });
+    }
 
-        if (rows.length === 0) {
-            return res.status(404).json({ success: false, message: "This phone number is not registered" });
+    try {
+        const key = otpKey(phoneNumber);
+        const stored = await redisClient.get(key);
+
+        if (!stored) {
+            return res.status(400).json({ success: false, message: "This code has expired or was never sent. Please request a new one." });
         }
 
-        const user = rows[0];
+        const entry = JSON.parse(stored);
 
-        if (user.otp !== otp) {
+        if (entry.otp !== otp) {
+            entry.attempts = (entry.attempts || 0) + 1;
+            if (entry.attempts >= OTP_MAX_ATTEMPTS) {
+                await redisClient.del(key);
+                return res.status(400).json({ success: false, message: "Too many wrong codes. Please request a new one." });
+            }
+            await redisClient.set(key, JSON.stringify(entry), { KEEPTTL: true });
             return res.status(400).json({ success: false, message: "Invalid OTP" });
         }
 
-        // Hash the new password
-        const hashedPassword = await bcrypt.hash(password, 8);
+        // Code is correct - use it up so it can't be replayed.
+        await redisClient.del(key);
 
-        // Update the password in the database
-        await db.query("UPDATE users SET password = ?, otp = NULL WHERE phone = ?", [hashedPassword, phoneNumber]);
+        const hashedPassword = await bcrypt.hash(password, 8);
+        // Bumping token_version logs the account out of every existing session.
+        await db.query(
+            "UPDATE users SET password = ?, otp = NULL, token_version = COALESCE(token_version, 0) + 1 WHERE id = ?",
+            [hashedPassword, entry.userId]
+        );
+
+        await logPasswordEvent(req, {
+            targetId: entry.userId,
+            description: `Password for ${await describeUser(entry.userId)} was reset with an SMS code sent to ${phoneNumber}`,
+        });
 
         res.json({ success: true, message: "Password reset successfully" });
     } catch (error) {
@@ -754,13 +849,27 @@ router.post('/change-password', verifyToken, async (req, res) => {
         // Hash the new password
         const hashedNewPassword = await bcrypt.hash(newPassword, 8);
 
-        // Update the password in the database
+        // Update the password and bump token_version, which logs this account
+        // out of every other session (e.g. anyone who had the old password).
+        const newTokenVersion = (Number(user.token_version) || 0) + 1;
         await db.execute(
-            'UPDATE users SET password = ? WHERE id = ?',
-            [hashedNewPassword, userId]
+            'UPDATE users SET password = ?, token_version = ? WHERE id = ?',
+            [hashedNewPassword, newTokenVersion, userId]
         );
 
-        res.json({ message: 'Password changed successfully' });
+        await logPasswordEvent(req, {
+            actorId: userId,
+            description: `${user.name} (${user.user_type}) changed their own password`,
+        });
+
+        // Fresh token for this session so the user who just changed it stays logged in.
+        const token = jwt.sign(
+            { id: user.id, user_type: user.user_type, company_id: user.company_id, token_version: newTokenVersion },
+            process.env.JWT_SECRET,
+            { expiresIn: '365d' }
+        );
+
+        res.json({ message: 'Password changed successfully', token });
     } catch (error) {
         console.error('Change password error:', error);
         res.status(500).json({ message: 'An error occurred while changing the password' });
